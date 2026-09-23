@@ -48,8 +48,25 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Detect upstream marker change
+        id: changes
+        run: |
+          BEFORE="${{ github.event.before }}"
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")
+          else
+            CHANGED_FILES=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          fi
+
+          if grep -Fxq ".github/upstream-ism-tag.txt" <<< "$CHANGED_FILES"; then
+            echo "upstream_marker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "upstream_marker=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Read version from package.json
         id: pkg
+        if: steps.changes.outputs.upstream_marker != 'true'
         run: |
           VERSION=$(node -p "require('./package.json').version")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -57,6 +74,7 @@ jobs:
 
       - name: Check if tag already exists
         id: check
+        if: steps.changes.outputs.upstream_marker != 'true'
         run: |
           if git rev-parse "refs/tags/${{ steps.pkg.outputs.tag }}" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
@@ -65,7 +83,7 @@ jobs:
           fi
 
       - name: Create and push tag
-        if: steps.check.outputs.exists == 'false'
+        if: steps.changes.outputs.upstream_marker != 'true' && steps.check.outputs.exists == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -73,7 +91,7 @@ jobs:
           git push origin "${{ steps.pkg.outputs.tag }}"
 
       - name: Dispatch release workflow
-        if: steps.check.outputs.exists == 'false'
+        if: steps.changes.outputs.upstream_marker != 'true' && steps.check.outputs.exists == 'false'
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
