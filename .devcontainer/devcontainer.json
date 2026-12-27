@@ -1,7 +1,7 @@
 {
   "name": "ISM MCP Server",
   "build": {
-    "dockerfile": "DockerFile"
+    "dockerfile": "Dockerfile"
   },
   "workspaceFolder": "/workspaces/ism-mcp",
   "features": {

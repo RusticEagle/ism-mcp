@@ -81,17 +81,7 @@ export const APPLICABILITY_LABELS: Record<Applicability, string> = {
   TS: "TOP SECRET",
 };
 
-export type ProfileName =
-  | "ISM_NON_CLASSIFIED"
-  | "ISM_OFFICIAL_SENSITIVE"
-  | "ISM_PROTECTED"
-  | "ISM_SECRET"
-  | "ISM_TOP_SECRET"
-  | "ISM_E8_ML1"
-  | "ISM_E8_ML2"
-  | "ISM_E8_ML3";
-
-export const PROFILE_NAMES: ProfileName[] = [
+export const PROFILE_NAMES = [
   "ISM_NON_CLASSIFIED",
   "ISM_OFFICIAL_SENSITIVE",
   "ISM_PROTECTED",
@@ -100,4 +90,5 @@ export const PROFILE_NAMES: ProfileName[] = [
   "ISM_E8_ML1",
   "ISM_E8_ML2",
   "ISM_E8_ML3",
-];
+] as const;
+export type ProfileName = (typeof PROFILE_NAMES)[number];

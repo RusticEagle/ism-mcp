@@ -8,17 +8,16 @@ Data is sourced live from the official ASD/ACSC OSCAL mirror:
 
 > <https://github.com/AustralianCyberSecurityCentre/ism-oscal>
 
-Each git tag in that repository is one published ISM release. The server
-discovers tags dynamically via the GitHub API, so:
+Node discovers date-tagged releases via the GitHub API and fetches data by
+commit SHA. npm and GitHub release bundles include historical catalogs back to
+`v2022.09.14` and available historical profiles. The hosted Worker and offline
+Node installations serve the releases included in their deployed bundle.
 
-- **All historical versions** back to `v2022.09.14` are available.
-- **The current version** is whichever tag is newest.
-- **Future versions** automatically appear the moment ASD publishes a new tag —
-  no code changes or redeploys required.
-
-Catalog and profile JSON is cached on disk (default
-`~/.cache/ism-mcp/`, override with `ISM_MCP_CACHE_DIR`). Tag listings are
-refreshed every six hours (override with `ISM_MCP_TAGS_TTL_MS`).
+Node refreshes tags on demand after six hours by default. If GitHub is
+unavailable, it can serve the last known version list. `list_versions` reports
+`dataSource`, `checkedAt`, and `stale`; `stale: true` means the list was not
+confirmed current against upstream. Check it before an assessment, then pin
+the specific release. New bundles record file sizes and SHA-256 digests.
 
 ## Capabilities
 
@@ -33,10 +32,18 @@ refreshed every six hours (override with `ISM_MCP_TAGS_TTL_MS`).
 | `search_controls`      | Full-text search across labels, titles, statements, and group paths.                              |
 | `get_control`          | Full detail for a single control by OSCAL id or human label (e.g. `GOV-01`), as JSON or Markdown. |
 | `get_controls`         | Full detail for multiple controls in one call, with unmatched identifiers and optional deduplication. |
-| `compare_versions`     | Diff two ISM releases — added, removed, and modified controls.                                    |
-| `list_profiles`        | List the eight OSCAL profiles (NC / OS / P / S / TS + E8 ML1/2/3).                                |
+| `compare_versions`     | Paginate added, removed, and modified controls, including section moves.                         |
+| `list_profiles`        | List the eight profile names and their availability for the selected release.                   |
 | `get_profile_controls` | Resolved set of controls for a given baseline or Essential Eight maturity level.                  |
-| `cache_info`           | Inspect the local cache.                                                                          |
+| `cache_info`           | Inspect the local cache (stdio only).                                                            |
+
+Follow `nextOffset` until it is `null` when listing, searching, or comparing.
+Version comparisons return totals for the complete diff regardless of page.
+Control lookups accept exact IDs or unique labels, case-insensitively.
+`get_controls` accepts up to 100 IDs per call; request `includeRaw: true` for
+the raw OSCAL fields. Use `includeStatement: true` with `get_profile_controls`
+for statements from the resolved profile. Profile availability is `null` if it
+cannot be determined from the bundle.
 
 ### Resources (templates)
 
@@ -49,14 +56,23 @@ refreshed every six hours (override with `ISM_MCP_TAGS_TTL_MS`).
 - `ism_compliance_check` — generate a structured compliance assessment of a system against a baseline.
 - `ism_change_brief` — produce a change-management brief between two ISM releases.
 
-## Install / build
+## Install
+
+Install the npm package or download the matching tarball from [GitHub
+Releases](https://github.com/RusticEagle/ism-mcp/releases/latest). The tarball
+includes ISM data but not npm dependencies. For a fresh air-gapped install,
+use a dependency mirror or build and transfer the Docker image before going offline.
+
+To build from source:
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
 
 The compiled entrypoint is `dist/index.js` and is exposed as the `ism-mcp` bin.
+Run `npm test` for offline fixture-based smoke tests for stdio, Node HTTP, and
+the Worker. Use `npm run bundle` to fetch ISM data for local offline use.
 
 ## Run
 
@@ -105,6 +121,8 @@ npm run inspect
 | Variable              | Purpose                                          |
 | --------------------- | ------------------------------------------------ |
 | `ISM_MCP_CACHE_DIR`   | Override on-disk cache directory.                |
+| `ISM_MCP_DATA_DIR`    | Override bundled data directory.                 |
+| `ISM_MCP_OFFLINE`     | Set to `1` to disable upstream lookups.           |
 | `ISM_MCP_TAGS_TTL_MS` | Tag-list cache TTL in milliseconds (default 6h). |
 
 ## Example prompts to try
@@ -125,28 +143,36 @@ unaffiliated tool that consumes the publicly published OSCAL data.
 
 Three GitHub Actions workflows ship with the repo:
 
-- **`.github/workflows/ci.yml`** — type-checks, builds, and runs the offline smoke test on every push and PR. On normal `main` pushes it still creates a version tag and dispatches the release workflow; when `.github/upstream-ism-tag.txt` changes, it skips that dispatch so the marker-triggered release path owns the deployment.
-- **`.github/workflows/release.yml`** — runs when `.github/upstream-ism-tag.txt` changes on `main` (or by manual dispatch), bundles the latest data, builds, packs the tarball, generates checksums, creates the version tag and GitHub Release with the tarball and `data/index.json` attached, updates a rolling `latest` git tag to the released commit, and (optionally) publishes to npm. If Cloudflare credentials are configured, it deploys a Cloudflare Worker that serves the site and exposes the MCP Streamable HTTP endpoint at `/mcp` (manual dispatch can disable this via `deploy_cloudflare=false`).
-- **`.github/workflows/upstream-sync.yml`** — checks the upstream ACSC ISM OSCAL repository on a daily schedule (or manual dispatch). When a new ISM tag is published upstream, it updates `.github/upstream-ism-tag.txt`, bumps the package patch version, commits the update to `main`, and lets the marker-triggered release workflow create the GitHub Release and deploy to Cloudflare Workers.
+- **CI** builds, tests, and audits runtime dependencies on pushes to `main` and PRs.
+- **Sync Upstream ISM Releases** checks upstream daily. When the ISM tag changes,
+  it bumps the patch version, updates `.github/upstream-ism-tag.txt`, and pushes
+  the change to `main`. It calls the reusable release workflow directly for the
+  unpublished commit, rather than relying on a workflow-token push to trigger it.
+- **Release** builds and validates a bundle through the ISM tag recorded for
+  that commit, creates the package version tag, and optionally deploys it to
+  Cloudflare. When deployment is enabled it checks the public manifest and
+  application version before publishing. It attaches the npm tarball, its
+  checksum, and the bundle manifest to the GitHub release.
 
 ### One-time repository setup
 
-1. Settings → Actions → General → Workflow permissions: **Read and write**.
-2. (Optional) configure repository credentials for npm publish on release.
-3. Update the `repository`, `homepage`, and `bugs` fields in `package.json` (replace `OWNER`).
-4. (Optional) configure Cloudflare account credentials in repository secrets to enable Workers deployment on release.
+Allow the sync and tag jobs to write to their intended refs under your branch
+and tag policies. Set `NPM_TOKEN` if the workflow should publish to npm, and
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to enable Worker deployment.
 
 ### Cutting a release
 
 ```bash
 # bump version
-npm version patch        # or minor / major
-git push --follow-tags
+npm version patch --no-git-tag-version
+git add package.json package-lock.json
+git commit -m "Bump package version"
+git push
 ```
 
-Manual releases run CI first; when CI succeeds on `main`, it creates the version tag and dispatches `release.yml`, which builds an offline-ready `ism-mcp-<version>.tgz`, attaches it to the GitHub Release, and (optionally) publishes the package to npm and deploys the Cloudflare Worker endpoint.
-
-Upstream ISM releases are also checked automatically once per day. If a new upstream tag is detected, the sync workflow updates `.github/upstream-ism-tag.txt`, bumps the package version, pushes the update to `main`, and the release workflow creates the GitHub Release and deploys the Cloudflare Worker endpoint.
+Run **Release** manually against `main` for an immediate release. The sync
+workflow also retries the current version if it has not been published.
+Do not create the version tag locally; the release workflow owns it.
 
 For remote AI clients, add the remote MCP server with this URL:
 
@@ -176,25 +202,26 @@ node dist/index.js --http
 
 Endpoints:
 
-- `POST /mcp` — JSON-RPC over Streamable HTTP (per-session via `Mcp-Session-Id` header).
+- `POST /mcp` — stateless JSON-RPC over Streamable HTTP.
 - `GET /health` — liveness probe.
-- `GET /` — plain-text usage hint.
-- `GET /.well-known/oauth-protected-resource/mcp` — protected resource metadata for MCP OAuth discovery.
-- `GET /.well-known/oauth-authorization-server` — authorization server metadata.
-- `POST /register` — dynamic client registration.
-- `POST /token` — token issuance for registered clients using `client_credentials`.
+- `GET /` — usage hint on Node and documentation site on Cloudflare.
 
-The hosted Cloudflare deployment supports dynamic client registration and `client_credentials` token exchange in addition to unauthenticated MCP access.
-
-For durable client registrations and issued tokens across Worker restarts, bind a Cloudflare KV namespace as `AUTH_KV`. If `AUTH_KV` is not configured, the Worker falls back to in-memory auth state.
+HTTP serves public data anonymously; OAuth discovery, registration, and token
+issuance are not supported. Use an authenticated gateway if access should be
+restricted. Native clients may omit `Origin`. Browser clients must send an
+allowed origin; on the Worker the same origin is allowed by default. Requests
+have a 256 KiB body limit and local per-IP and concurrency limits; use edge rate
+limiting for deployment-wide quotas. Avoid submitting sensitive system
+descriptions to a public server or AI platform.
 
 Environment variables:
 
 | Variable        | Purpose                                                                    |
 | --------------- | -------------------------------------------------------------------------- |
 | `MCP_TRANSPORT` | `stdio` (default for CLI) or `http`. The Docker image sets this to `http`. |
-| `PORT` / `HOST` | Bind address (defaults: `0.0.0.0:8080`).                                   |
+| `PORT` / `HOST` | Node bind address (default `127.0.0.1:8080`; Docker explicitly binds `0.0.0.0`). |
 | `MCP_HTTP_PATH` | URL path for the MCP endpoint (default `/mcp`).                            |
+| `MCP_ALLOWED_ORIGINS` | Optional comma-separated list of exact trusted browser origins.     |
 
 ### Connect a client to the remote endpoint
 

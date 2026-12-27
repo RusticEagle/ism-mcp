@@ -31,12 +31,13 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "dev": "tsc -w -p tsconfig.json",
-    "bundle": "node scripts/fetch-data.mjs",
-    "rebundle": "rm -rf data && node scripts/fetch-data.mjs",
+    "test": "npm run build && node --test tests/smoke.mjs",
+    "bundle": "npm run build && node scripts/fetch-data.mjs",
+    "rebundle": "npm run build && node scripts/fetch-data.mjs --refresh",
     "prepack": "npm run build",
-    "release": "npm run rebundle && npm run build && npm pack",
-    "site": "node scripts/build-site.mjs",
-    "site:full": "npm run rebundle && npm run build && npm pack && node scripts/build-site.mjs",
+    "release": "npm run rebundle && npm pack --ignore-scripts",
+    "site": "npm run build && node scripts/build-site.mjs",
+    "site:full": "npm run rebundle && node scripts/build-site.mjs",
     "docker:build": "docker build -t ism-mcp:latest .",
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js"
   },
@@ -53,13 +54,12 @@
     "air-gapped"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.20.0",
-    "zod": "^3.23.8"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.6.0"
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
   },
   "publishConfig": {
     "access": "public"

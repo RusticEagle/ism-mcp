@@ -4,25 +4,23 @@
 // Inputs:
 //   - README.md            (rendered to HTML)
 //   - data/index.json      (list of bundled ISM versions)
-//   - ism-mcp-*.tgz        (npm tarball, optional — copied as a download)
 //   - package.json         (version)
 // Output:
 //   - site/index.html
 //   - site/data/index.json
-//   - site/download/ism-mcp-<version>.tgz   (if a tarball is present)
 
 import {
   mkdir,
   readFile,
   writeFile,
   copyFile,
-  readdir,
-  stat,
   cp,
+  rm,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bundlePath, BundleSchema } from "../dist/data.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SITE = join(ROOT, "site");
@@ -45,8 +43,8 @@ function escapeHtml(s) {
 function renderInline(s) {
   // Links [text](url)
   s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, t, u) => {
-    const href = u.replace(/"/g, "%22");
-    return `<a href="${href}">${t}</a>`;
+    if (!/^(?:https?:\/\/|#)/i.test(u)) return t;
+    return `<a href="${escapeHtml(u)}">${t}</a>`;
   });
   // Inline code
   s = s.replace(/`([^`]+)`/g, (_m, c) => `<code>${escapeHtml(c)}</code>`);
@@ -278,7 +276,6 @@ const SHELL = `<!DOCTYPE html>
       <div class="badges">
         <span class="badge">v{{pkgVersion}}</span>
         <span class="badge">{{versionCount}} ISM releases bundled</span>
-        <span class="badge">{{controlCount}}+ controls</span>
         <span class="badge">MIT licensed</span>
       </div>
       <div class="hero-cta">
@@ -290,7 +287,7 @@ const SHELL = `<!DOCTYPE html>
   </header>
   <main>
     <section class="cards">
-      <div class="card"><h3>ISM versions</h3><div class="num">{{versionCount}}</div><p>Every published release from <code>{{oldestVersion}}</code> to <code>{{latestVersion}}</code> is bundled.</p></div>
+      <div class="card"><h3>ISM versions</h3><div class="num">{{versionCount}}</div><p>Bundled range: <code>{{oldestVersion}}</code> to <code>{{latestVersion}}</code>.</p></div>
       <div class="card"><h3>OSCAL profiles</h3><div class="num">8</div><p>Five classification baselines + Essential Eight ML1/2/3.</p></div>
       <div class="card"><h3>Offline ready</h3><div class="num">100%</div><p>Set <code>ISM_MCP_OFFLINE=1</code> for fully air-gapped operation.</p></div>
     </section>
@@ -321,39 +318,30 @@ async function main() {
   let manifest = { generatedAt: null, count: 0, versions: [], source: "" };
   const manifestPath = join(ROOT, "data", "index.json");
   if (existsSync(manifestPath)) {
-    manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    manifest = BundleSchema.parse(JSON.parse(await readFile(manifestPath, "utf8")));
   }
 
   await ensure(SITE);
+  await rm(join(SITE, "data"), { recursive: true, force: true });
+  await rm(join(SITE, "download"), { recursive: true, force: true });
   await ensure(join(SITE, "data"));
   if (existsSync(manifestPath)) {
     await copyFile(manifestPath, join(SITE, "data", "index.json"));
   }
 
   // Copy bundled version payloads so Cloudflare Worker can serve fully offline MCP data.
-  const bundledVersionsPath = join(ROOT, "data", "versions");
-  if (existsSync(bundledVersionsPath)) {
-    await cp(bundledVersionsPath, join(SITE, "data", "versions"), {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  // Find latest tarball if any.
-  let downloadButton = `<a class="btn primary" href="${pkg.repository?.url ?? "#"}#install">Install</a>`;
-  const tgzCandidates = (await readdir(ROOT)).filter(
-    (f) => f.startsWith("ism-mcp-") && f.endsWith(".tgz"),
-  );
-  if (tgzCandidates.length > 0) {
-    tgzCandidates.sort();
-    const tgz = tgzCandidates[tgzCandidates.length - 1];
-    await ensure(join(SITE, "download"));
-    await copyFile(join(ROOT, tgz), join(SITE, "download", tgz));
-    const sizeMb = (
-      (await stat(join(SITE, "download", tgz))).size /
-      (1024 * 1024)
-    ).toFixed(1);
-    downloadButton = `<a class="btn primary" href="download/${tgz}">Download .tgz (${sizeMb} MB)</a>`;
+  for (const version of manifest.versions) {
+    if (!version.files) {
+      // Legacy bundles have no file inventory, so preserve the available version directory.
+      await cp(join(ROOT, "data", "versions", version.tag), join(SITE, "data", "versions", version.tag), { recursive: true });
+      continue;
+    }
+    for (const file of Object.keys(version.files)) {
+      const relative = bundlePath(version, file);
+      const target = join(SITE, "data", relative);
+      await ensure(dirname(target));
+      await copyFile(join(ROOT, "data", relative), target);
+    }
   }
 
   const versions = manifest.versions ?? [];
@@ -364,11 +352,6 @@ async function main() {
     )
     .join("");
 
-  // Approximate control count from the freshest catalog if we have it.
-  let controlCount = "1100";
-  if (versions[0]?.controlCount)
-    controlCount = String(versions[0].controlCount);
-
   const repoUrl =
     typeof pkg.repository === "string"
       ? pkg.repository
@@ -377,15 +360,14 @@ async function main() {
 
   const out = html(SHELL, {
     title: "ism-mcp — ACSC Information Security Manual MCP server",
-    description: pkg.description ?? "",
-    pkgVersion: pkg.version,
+    description: escapeHtml(pkg.description ?? ""),
+    pkgVersion: escapeHtml(pkg.version),
     versionCount: String(versions.length || 0),
-    controlCount,
     oldestVersion:
       versions.length > 0 ? versions[versions.length - 1].id : "n/a",
     latestVersion: versions.length > 0 ? versions[0].id : "n/a",
-    downloadButton,
-    repoUrl,
+    downloadButton: `<a class="btn primary" href="${escapeHtml(repoUrl)}/releases/latest">Download from GitHub</a>`,
+    repoUrl: escapeHtml(repoUrl),
     readme: readmeHtml,
     versionList,
     bundleSha: versions[0]?.sha?.slice(0, 7) ?? "n/a",

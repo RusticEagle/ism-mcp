@@ -1,391 +1,235 @@
-import { mkdir, readFile, writeFile, stat, readdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { join, dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { gunzipSync } from "node:zlib";
-import type {
-  OscalCatalogDoc,
-  OscalProfileDoc,
-  ProfileName,
-} from "./types.js";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
+import {
+  availableProfiles, bundlePath, BundleSchema, CatalogCache, CATALOG_FILE,
+  MAX_DOCUMENT_BYTES, parseCatalog, parseUpstreamTags, profileFile, readBytes,
+  sortVersions, SOURCE, verifyFile, type IsmVersion, type LoadedCatalog, type VersionList,
+} from "./data.js";
+import { PROFILE_NAMES, type ProfileName } from "./types.js";
 
-/**
- * Source of truth: the official ASD/ACSC ISM OSCAL mirror.
- *   https://github.com/AustralianCyberSecurityCentre/ism-oscal
- *
- * Each git tag (e.g. `v2026.03.24`) corresponds to a published ISM release.
- * Lookup order for catalogs and profiles:
- *   1. Bundled offline data shipped with the package (data/).
- *   2. User cache directory (writable, populated from network).
- *   3. Live GitHub fetch (unless ISM_MCP_OFFLINE is set).
- *
- * Tag discovery merges the bundled tag list with any newer tags pulled from
- * GitHub, so a deployed package keeps working forever offline AND continues
- * to discover newly published releases when the network is available.
- */
+const REPOSITORY = "AustralianCyberSecurityCentre/ism-oscal";
+const API = `https://api.github.com/repos/${REPOSITORY}/tags`;
+const RAW = `https://raw.githubusercontent.com/${REPOSITORY}`;
+const BUNDLE_DIR = process.env.ISM_MCP_DATA_DIR ?? fileURLToPath(new URL("../data", import.meta.url));
+const CACHE_DIR = process.env.ISM_MCP_CACHE_DIR ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "ism-mcp");
+const INDEX_PATH = join(CACHE_DIR, "version-index.json");
+const OFFLINE = /^(1|true|yes)$/i.test(process.env.ISM_MCP_OFFLINE ?? "");
+const TTL = Number(process.env.ISM_MCP_TAGS_TTL_MS ?? 6 * 60 * 60 * 1000);
+const REFRESH_BACKOFF = 60_000;
+const decode = new TextDecoder("utf-8", { fatal: true });
+const decompress = promisify(gunzip);
+const catalogs = new CatalogCache(24 * 1024 * 1024);
+const pendingCatalogs = new Map<string, Promise<LoadedCatalog>>();
 
-const GH_OWNER = "AustralianCyberSecurityCentre";
-const GH_REPO = "ism-oscal";
-const GH_API = `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}`;
-const GH_RAW = `https://raw.githubusercontent.com/${GH_OWNER}/${GH_REPO}`;
+let bundleTask: ReturnType<typeof readIndex> | undefined;
+let snapshot: VersionList | undefined;
+let pendingVersions: Promise<VersionList> | undefined;
+let lastAttempt = 0;
 
-export interface IsmVersion {
-  /** Tag name, e.g. "v2026.03.24" */
-  tag: string;
-  /** Semver-ish id without the leading "v", e.g. "2026.03.24" */
-  id: string;
-  /** Commit SHA the tag points at */
-  sha: string;
-  /** Publication date parsed from tag (YYYY-MM-DD), best-effort. */
-  date: string | null;
-  /** Whether this version's data is bundled with the package. */
-  bundled?: boolean;
+function warn(message: string, err: unknown): void {
+  console.error(`[ism-mcp] ${message}: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-const OFFLINE = (() => {
-  const v = (process.env.ISM_MCP_OFFLINE ?? "").toLowerCase();
-  return v === "1" || v === "true" || v === "yes";
-})();
-
-const CACHE_DIR =
-  process.env.ISM_MCP_CACHE_DIR ??
-  join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "ism-mcp");
-
-const TAGS_TTL_MS = Number(
-  process.env.ISM_MCP_TAGS_TTL_MS ?? 6 * 60 * 60 * 1000,
-);
-
-// ---------------------------------------------------------------------------
-// Bundled data location
-// ---------------------------------------------------------------------------
-// When compiled, this file lives at <pkg>/dist/sources.js, so the bundled
-// data folder is at <pkg>/data/. Override with ISM_MCP_DATA_DIR.
-
-function defaultBundledDir(): string {
-  try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    return resolve(here, "..", "data");
-  } catch {
-    return resolve(process.cwd(), "data");
-  }
+function missing(err: unknown): boolean {
+  return err instanceof Error && "code" in err && err.code === "ENOENT";
 }
 
-const BUNDLED_DIR = process.env.ISM_MCP_DATA_DIR ?? defaultBundledDir();
-
-interface BundleIndex {
-  generatedAt: string;
-  source: string;
-  versions: IsmVersion[];
-}
-
-let bundleIndexMemo: BundleIndex | null | undefined;
-
-async function loadBundleIndex(): Promise<BundleIndex | null> {
-  if (bundleIndexMemo !== undefined) return bundleIndexMemo;
-  const indexPath = join(BUNDLED_DIR, "index.json");
-  if (!existsSync(indexPath)) {
-    bundleIndexMemo = null;
-    return null;
-  }
-  try {
-    const raw = await readFile(indexPath, "utf8");
-    bundleIndexMemo = JSON.parse(raw) as BundleIndex;
-    return bundleIndexMemo;
-  } catch {
-    bundleIndexMemo = null;
-    return null;
-  }
-}
-
-function bundlePathFor(tag: string, file: string): string {
-  return join(BUNDLED_DIR, "versions", tag, `${file}.gz`);
-}
-
-async function readBundledFile(
-  tag: string,
-  file: string,
-): Promise<string | null> {
-  const p = bundlePathFor(tag, file);
-  if (!existsSync(p)) return null;
-  const buf = await readFile(p);
-  return gunzipSync(buf).toString("utf8");
-}
-
-// ---------------------------------------------------------------------------
-// Cache + HTTP helpers
-// ---------------------------------------------------------------------------
-
-async function ensureCacheDir(): Promise<void> {
-  if (!existsSync(CACHE_DIR)) {
-    await mkdir(CACHE_DIR, { recursive: true });
-  }
-}
-
-function ghHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "ism-mcp/0.1",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-  return headers;
-}
-
-function parseDateFromTag(tag: string): string | null {
-  const m = tag.match(/^v(\d{4})\.(\d{1,2})\.(\d{1,2})$/);
-  if (!m) return null;
-  const [, y, mo, d] = m;
-  return `${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`;
-}
-
-function compareVersionsDesc(a: IsmVersion, b: IsmVersion): number {
-  if (a.date && b.date) return b.date.localeCompare(a.date);
-  return b.tag.localeCompare(a.tag);
-}
-
-// ---------------------------------------------------------------------------
-// Tag discovery
-// ---------------------------------------------------------------------------
-
-interface CachedTags {
-  fetchedAt: number;
-  versions: IsmVersion[];
-}
-
-let tagsMemo: CachedTags | null = null;
-
-export function isOffline(): boolean {
-  return OFFLINE;
-}
-
-export async function listVersions(
-  opts: { force?: boolean } = {},
-): Promise<IsmVersion[]> {
-  const now = Date.now();
-  if (!opts.force && tagsMemo && now - tagsMemo.fetchedAt < TAGS_TTL_MS) {
-    return tagsMemo.versions;
-  }
-
-  const bundled = await loadBundleIndex();
-  const bundledVersions = (bundled?.versions ?? []).map((v) => ({
-    ...v,
-    bundled: true,
-  }));
-
-  if (OFFLINE) {
-    if (bundledVersions.length === 0) {
-      throw new Error(
-        "ISM_MCP_OFFLINE is set but no bundled data was found. " +
-          "Run `npm run bundle` (or use a release tarball that includes data/).",
-      );
-    }
-    bundledVersions.sort(compareVersionsDesc);
-    tagsMemo = { fetchedAt: now, versions: bundledVersions };
-    return bundledVersions;
-  }
-
-  await ensureCacheDir();
-  const cacheFile = join(CACHE_DIR, "tags.json");
-
-  try {
-    const networkVersions = await fetchAllTagsFromGitHub();
-    const merged = mergeVersions(bundledVersions, networkVersions);
-    tagsMemo = { fetchedAt: now, versions: merged };
-    await writeFile(cacheFile, JSON.stringify(tagsMemo), "utf8");
-    return merged;
-  } catch (err) {
-    if (bundledVersions.length > 0) {
-      bundledVersions.sort(compareVersionsDesc);
-      tagsMemo = { fetchedAt: now, versions: bundledVersions };
-      return bundledVersions;
-    }
-    if (existsSync(cacheFile)) {
-      const raw = await readFile(cacheFile, "utf8");
-      const cached = JSON.parse(raw) as CachedTags;
-      tagsMemo = cached;
-      return cached.versions;
-    }
+async function readOptional(path: string): Promise<Buffer | null> {
+  try { return await readFile(path); }
+  catch (err) {
+    if (missing(err)) return null;
     throw err;
   }
 }
 
-function mergeVersions(
-  bundled: IsmVersion[],
-  network: IsmVersion[],
-): IsmVersion[] {
-  const byTag = new Map<string, IsmVersion>();
-  for (const v of bundled) byTag.set(v.tag, { ...v, bundled: true });
-  for (const v of network) {
-    const existing = byTag.get(v.tag);
-    byTag.set(v.tag, { ...v, bundled: existing?.bundled ?? false });
-  }
-  const merged = [...byTag.values()];
-  merged.sort(compareVersionsDesc);
-  return merged;
+async function readIndex(path: string) {
+  const contents = await readOptional(path);
+  return contents && BundleSchema.parse(JSON.parse(contents.toString("utf8")));
 }
 
-async function fetchAllTagsFromGitHub(): Promise<IsmVersion[]> {
-  const versions: IsmVersion[] = [];
-  let page = 1;
-  while (true) {
-    const url = `${GH_API}/tags?per_page=100&page=${page}`;
-    const res = await fetch(url, { headers: ghHeaders() });
-    if (!res.ok) {
-      throw new Error(
-        `GitHub API ${res.status} listing tags: ${await res.text()}`,
-      );
-    }
-    const tags = (await res.json()) as Array<{
-      name: string;
-      commit: { sha: string };
-    }>;
-    if (tags.length === 0) break;
-    for (const t of tags) {
-      versions.push({
-        tag: t.name,
-        id: t.name.replace(/^v/, ""),
-        sha: t.commit.sha,
-        date: parseDateFromTag(t.name),
-      });
-    }
-    if (tags.length < 100) break;
-    page += 1;
+function loadBundle() {
+  return bundleTask ??= readIndex(join(BUNDLE_DIR, "index.json"));
+}
+
+async function writeAtomic(path: string, bytes: Uint8Array | string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temp, bytes, { mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
   }
-  versions.sort(compareVersionsDesc);
+}
+
+function combine(bundled: IsmVersion[], discovered: IsmVersion[]): IsmVersion[] {
+  const byTag = new Map(bundled.map((version) => [version.tag, version]));
+  for (const version of discovered) {
+    const bundledVersion = byTag.get(version.tag);
+    if (bundledVersion?.bundled && bundledVersion.sha === version.sha) continue;
+    byTag.set(version.tag, { ...version, bundled: false, files: undefined });
+  }
+  return sortVersions([...byTag.values()]);
+}
+
+async function fetchTags(): Promise<IsmVersion[]> {
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "ism-mcp",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const versions: IsmVersion[] = [];
+  const signal = AbortSignal.timeout(10_000);
+  for (let page = 1; ; page++) {
+    const response = await fetch(`${API}?per_page=100&page=${page}`, { headers, signal, redirect: "error" });
+    if (!response.ok) throw new Error(`GitHub tags request returned HTTP ${response.status}`);
+    const tags: unknown = JSON.parse(decode.decode(await readBytes(response.body, 1024 * 1024)));
+    if (!Array.isArray(tags)) throw new Error("Invalid GitHub tags response");
+    versions.push(...parseUpstreamTags(tags));
+    if (tags.length < 100) break;
+  }
+  if (!versions.length) throw new Error("Upstream has no valid ISM releases");
   return versions;
 }
 
-/** Resolve a user-supplied version (or "latest"/undefined) to a concrete tag. */
-export async function resolveVersion(
-  input?: string | null,
-): Promise<IsmVersion> {
-  const versions = await listVersions();
-  if (versions.length === 0) {
-    throw new Error(
-      "No ISM versions are available (no bundled data and network unreachable).",
-    );
-  }
-  if (!input || input === "latest") return versions[0];
-  const want = input.startsWith("v") ? input : `v${input}`;
-  const found = versions.find((v) => v.tag === want || v.id === input);
-  if (!found) {
-    throw new Error(
-      `Unknown ISM version "${input}". Use list_versions to see available releases.`,
-    );
-  }
-  return found;
-}
-
-// ---------------------------------------------------------------------------
-// File loading: bundled -> cache -> network
-// ---------------------------------------------------------------------------
-
-async function loadJsonForTag<T>(tag: string, file: string): Promise<T> {
-  const bundledText = await readBundledFile(tag, file);
-  if (bundledText) {
-    return JSON.parse(bundledText) as T;
-  }
-
-  await ensureCacheDir();
-  const safeTag = tag.replace(/[^A-Za-z0-9._-]/g, "_");
-  const cacheFile = join(CACHE_DIR, `${safeTag}__${file}`);
-  if (existsSync(cacheFile)) {
-    try {
-      const raw = await readFile(cacheFile, "utf8");
-      return JSON.parse(raw) as T;
-    } catch {
-      // fall through
-    }
-  }
-
+async function refreshVersions(force: boolean): Promise<VersionList> {
+  const bundle = await loadBundle().catch((err: unknown) => {
+    if (OFFLINE) throw err;
+    warn("cannot read bundled index", err);
+    return null;
+  });
+  const bundled = bundle?.versions.map((v) => ({ ...v, bundled: true })) ?? [];
   if (OFFLINE) {
-    throw new Error(
-      `Offline mode: ${file} for ${tag} is not bundled and not cached. ` +
-        "Run `npm run bundle` to pre-fetch all releases.",
-    );
+    if (!bundled.length) throw new Error("Offline mode requires an ISM bundle. Run npm run bundle or install a release.");
+    return { versions: sortVersions(bundled), source: "bundle", checkedAt: bundle?.generatedAt ?? null, stale: true };
   }
-  const url = `${GH_RAW}/${tag}/${file}`;
-  const res = await fetch(url, { headers: { "User-Agent": "ism-mcp/0.1" } });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
-  }
-  const text = await res.text();
-  await writeFile(cacheFile, text, "utf8");
-  return JSON.parse(text) as T;
-}
-
-export async function getCatalog(tag: string): Promise<OscalCatalogDoc> {
-  return loadJsonForTag<OscalCatalogDoc>(tag, "ISM_catalog.json");
-}
-
-export async function getProfile(
-  tag: string,
-  profile: ProfileName,
-  resolved: boolean,
-): Promise<OscalCatalogDoc | OscalProfileDoc> {
-  const file = resolved
-    ? `${profile}-baseline-resolved-profile_catalog.json`
-    : `${profile}-baseline_profile.json`;
-  return loadJsonForTag<OscalCatalogDoc | OscalProfileDoc>(tag, file);
-}
-
-// ---------------------------------------------------------------------------
-// Diagnostics
-// ---------------------------------------------------------------------------
-
-export async function getCacheInfo(): Promise<{
-  cacheDir: string;
-  cacheBytes: number;
-  cacheEntries: number;
-  bundleDir: string;
-  bundleEntries: number;
-  bundleBytes: number;
-  bundleAvailable: boolean;
-  bundledVersions: number;
-  offline: boolean;
-}> {
-  await ensureCacheDir();
-  const files = await readdir(CACHE_DIR);
-  let cacheBytes = 0;
-  for (const f of files) {
-    const s = await stat(join(CACHE_DIR, f));
-    cacheBytes += s.size;
+  const cached = await readIndex(INDEX_PATH).catch((err: unknown) => {
+    warn("cannot read cached version index", err);
+    return null;
+  });
+  if (!force && !snapshot && cached && Date.now() - Date.parse(cached.generatedAt) < TTL) {
+    return { versions: combine(bundled, cached.versions), source: "cache", checkedAt: cached.generatedAt, stale: false };
   }
 
-  let bundleEntries = 0;
-  let bundleBytes = 0;
-  let bundleAvailable = false;
-  let bundledVersions = 0;
-  if (existsSync(BUNDLED_DIR)) {
-    bundleAvailable = true;
-    const idx = await loadBundleIndex();
-    bundledVersions = idx?.versions.length ?? 0;
-    const versionsDir = join(BUNDLED_DIR, "versions");
-    if (existsSync(versionsDir)) {
-      const tags = await readdir(versionsDir);
-      for (const t of tags) {
-        const tagDir = join(versionsDir, t);
-        const inner = await readdir(tagDir);
-        for (const f of inner) {
-          const s = await stat(join(tagDir, f));
-          bundleEntries += 1;
-          bundleBytes += s.size;
-        }
-      }
+  lastAttempt = Date.now();
+  try {
+    const discovered = await fetchTags();
+    const checkedAt = new Date().toISOString();
+    await writeAtomic(INDEX_PATH, JSON.stringify({ source: SOURCE, generatedAt: checkedAt, versions: discovered }))
+      .catch((err: unknown) => warn("cannot persist version index", err));
+    return { versions: combine(bundled, discovered), source: "upstream", checkedAt, stale: false };
+  } catch (err) {
+    warn("cannot refresh upstream ISM releases", err);
+    const lastKnown = snapshot?.source !== "bundle" ? snapshot : undefined;
+    const versions = combine(bundled, lastKnown?.versions ?? cached?.versions ?? []);
+    if (!versions.length) throw err;
+    return {
+      versions,
+      source: lastKnown || cached ? "cache" : "bundle",
+      checkedAt: lastKnown?.checkedAt ?? cached?.generatedAt ?? bundle?.generatedAt ?? null,
+      stale: true,
+    };
+  }
+}
+
+export async function listVersions(force = false): Promise<VersionList> {
+  if (!Number.isFinite(TTL) || TTL < 0) throw new Error("ISM_MCP_TAGS_TTL_MS must be a nonnegative number");
+  if (pendingVersions) return pendingVersions;
+  const checkedAt = snapshot?.checkedAt ? Date.parse(snapshot.checkedAt) : 0;
+  if (snapshot && (
+    OFFLINE ||
+    Date.now() - lastAttempt < REFRESH_BACKOFF ||
+    (!force && !snapshot.stale && Date.now() - checkedAt < TTL)
+  )) return snapshot;
+  pendingVersions = refreshVersions(force).then((result) => snapshot = result)
+    .finally(() => { pendingVersions = undefined; });
+  return pendingVersions;
+}
+
+export async function listProfiles(version: IsmVersion): Promise<readonly ProfileName[] | null> {
+  const known = availableProfiles(version);
+  if (known || !version.bundled) return known;
+  const present = await Promise.all(PROFILE_NAMES.map(async (profile) => {
+    try {
+      await stat(join(BUNDLE_DIR, bundlePath(version, profileFile(profile))));
+      return profile;
+    } catch (err) {
+      if (missing(err)) return undefined;
+      throw err;
     }
+  }));
+  return present.filter((profile) => profile !== undefined);
+}
+
+async function readCatalog(version: IsmVersion, file: string, key: string): Promise<LoadedCatalog> {
+  if (version.files && !Object.hasOwn(version.files, file)) {
+    throw new Error(`${file} is not available in ISM ${version.id}.`);
+  }
+  if (version.bundled) {
+    const compressed = await readOptional(join(BUNDLE_DIR, bundlePath(version, file)));
+    if (compressed) {
+      const bytes = await decompress(compressed, { maxOutputLength: MAX_DOCUMENT_BYTES });
+      await verifyFile(version, file, bytes);
+      return catalogs.set(key, parseCatalog(decode.decode(bytes), file), bytes.length);
+    }
+    if (version.files) throw new Error(`Bundle is missing ${file} for ISM ${version.id}.`);
   }
 
+  const cachePath = join(CACHE_DIR, key);
+  try {
+    const cached = await readOptional(cachePath);
+    if (cached) {
+      if (cached.length > MAX_DOCUMENT_BYTES) throw new Error("Cached catalog exceeds size limit");
+      return catalogs.set(key, parseCatalog(decode.decode(cached), file), cached.length);
+    }
+  } catch (err) {
+    if (OFFLINE) throw err;
+    warn(`cannot use cached data for ${version.tag}/${file}`, err);
+  }
+  if (OFFLINE) throw new Error(`Offline: ${file} is not bundled or cached for ISM ${version.id}.`);
+
+  const response = await fetch(`${RAW}/${version.sha}/${file}`, {
+    headers: { "User-Agent": "ism-mcp" }, signal: AbortSignal.timeout(10_000), redirect: "error",
+  });
+  if (!response.ok) throw new Error(`Upstream returned HTTP ${response.status} for ISM ${version.id}/${file}.`);
+  const bytes = await readBytes(response.body);
+  const doc = parseCatalog(decode.decode(bytes), file);
+  await writeAtomic(cachePath, bytes).catch((err: unknown) => warn("cannot persist catalog", err));
+  return catalogs.set(key, doc, bytes.length);
+}
+
+export async function loadCatalog(version: IsmVersion, profile?: ProfileName): Promise<LoadedCatalog> {
+  const file = profile ? profileFile(profile) : CATALOG_FILE;
+  const key = `${version.sha}__${file}`;
+  const loaded = catalogs.get(key);
+  if (loaded) return loaded;
+  const pending = pendingCatalogs.get(key);
+  if (pending) return pending;
+  const task = readCatalog(version, file, key).finally(() => { pendingCatalogs.delete(key); });
+  pendingCatalogs.set(key, task);
+  return task;
+}
+
+export async function getCacheInfo() {
+  const bundle = await loadBundle();
+  const entries = await readdir(CACHE_DIR).catch((err: unknown) => {
+    if (missing(err)) return [];
+    throw err;
+  });
   return {
     cacheDir: CACHE_DIR,
-    cacheBytes,
-    cacheEntries: files.length,
-    bundleDir: BUNDLED_DIR,
-    bundleEntries,
-    bundleBytes,
-    bundleAvailable,
-    bundledVersions,
+    cacheEntries: entries.length,
+    bundleDir: BUNDLE_DIR,
+    bundleAvailable: bundle !== null,
+    bundledVersions: bundle?.versions.length ?? 0,
     offline: OFFLINE,
+    memoryCached: { catalogsAndProfiles: catalogs.size },
   };
 }

@@ -1,8 +1,11 @@
 node_modules
 dist/.tsbuildinfo
 .git
-.github
+.github/*
+!.github/upstream-ism-tag.txt
 .devcontainer
 *.tgz
 .cache
 tests
+data
+site

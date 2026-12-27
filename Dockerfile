@@ -8,15 +8,16 @@
 FROM node:22-alpine AS builder
 WORKDIR /build
 
-COPY package.json package-lock.json* ./
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY tsconfig.json ./
 COPY src ./src
 COPY scripts ./scripts
+COPY .github/upstream-ism-tag.txt ./
 
 # Compile TypeScript and bundle every published ISM release into ./data.
-RUN npm run build && node scripts/fetch-data.mjs
+RUN npm run build && ISM_MCP_EXPECTED_TAG="$(cat upstream-ism-tag.txt)" node scripts/fetch-data.mjs
 
 # Strip dev dependencies for the runtime image.
 RUN npm prune --omit=dev

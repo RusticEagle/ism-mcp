@@ -48,18 +48,25 @@ export function controlApplicability(c: OscalControl): Applicability[] {
   );
 }
 
-function collectStatement(parts: OscalPart[] | undefined): string {
+function collectStatement(parts: OscalPart[] | undefined, inStatement = false): string {
   if (!parts) return "";
   const out: string[] = [];
   for (const p of parts) {
-    if (p.name === "statement" && p.prose) out.push(p.prose);
-    if (p.parts) out.push(collectStatement(p.parts));
+    const statement = inStatement || p.name === "statement";
+    if (statement && p.prose) out.push(p.prose);
+    if (p.parts) out.push(collectStatement(p.parts, statement));
   }
   return out.join("\n").trim();
 }
 
 export function flattenCatalog(catalog: OscalCatalog): FlatControl[] {
   const out: FlatControl[] = [];
+  const addControls = (controls: OscalControl[] | undefined, path: string[]): void => {
+    for (const control of controls ?? []) {
+      out.push(toFlat(control, path));
+      addControls(control.controls, path);
+    }
+  };
   const walk = (
     nodes: OscalGroup[] | undefined,
     parentTitles: string[],
@@ -67,16 +74,12 @@ export function flattenCatalog(catalog: OscalCatalog): FlatControl[] {
     if (!nodes) return;
     for (const g of nodes) {
       const path = [...parentTitles, g.title];
-      for (const c of g.controls ?? []) {
-        out.push(toFlat(c, path));
-      }
+      addControls(g.controls, path);
       walk(g.groups, path);
     }
   };
   walk(catalog.groups, []);
-  for (const c of catalog.controls ?? []) {
-    out.push(toFlat(c, []));
-  }
+  addControls(catalog.controls, []);
   return out;
 }
 
@@ -146,10 +149,12 @@ export interface GroupSummary {
 }
 
 export function summarizeGroups(catalog: OscalCatalog): GroupSummary[] {
+  const count = (controls: OscalControl[] = []): number =>
+    controls.reduce((n, control) => n + 1 + count(control.controls), 0);
   const summarize = (g: OscalGroup, parent: string[]): GroupSummary => {
     const path = [...parent, g.title];
     const subgroups = (g.groups ?? []).map((sg) => summarize(sg, path));
-    const direct = g.controls?.length ?? 0;
+    const direct = count(g.controls);
     const indirect = subgroups.reduce((n, s) => n + s.controlCount, 0);
     return {
       title: g.title,
@@ -171,6 +176,7 @@ export interface ControlDiff {
     changes: {
       titleChanged: boolean;
       statementChanged: boolean;
+      sectionChanged: boolean;
       applicabilityAdded: Applicability[];
       applicabilityRemoved: Applicability[];
     };
@@ -195,6 +201,9 @@ export function diffControls(a: FlatControl[], b: FlatControl[]): ControlDiff {
     }
     const titleChanged = before.title !== after.title;
     const statementChanged = before.statement !== after.statement;
+    const sectionChanged =
+      before.groupPath.length !== after.groupPath.length ||
+      before.groupPath.some((title, i) => title !== after.groupPath[i]);
     const applicabilityAdded = after.applicability.filter(
       (x) => !before.applicability.includes(x),
     );
@@ -204,6 +213,7 @@ export function diffControls(a: FlatControl[], b: FlatControl[]): ControlDiff {
     if (
       titleChanged ||
       statementChanged ||
+      sectionChanged ||
       applicabilityAdded.length > 0 ||
       applicabilityRemoved.length > 0
     ) {
@@ -214,6 +224,7 @@ export function diffControls(a: FlatControl[], b: FlatControl[]): ControlDiff {
         changes: {
           titleChanged,
           statementChanged,
+          sectionChanged,
           applicabilityAdded,
           applicabilityRemoved,
         },

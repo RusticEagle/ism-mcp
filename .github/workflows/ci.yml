@@ -7,102 +7,19 @@ on:
     branches: [main]
 
 permissions:
-  actions: write
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Type-check & build
-        run: npm run build
-
-      - name: Smoke test (uses bundled data if present)
-        env:
-          ISM_MCP_OFFLINE: "1"
-        run: |
-          if [ -d data ] && [ "$(ls -A data 2>/dev/null)" ]; then
-            node --experimental-strip-types tests/smoke.mts || true
-          else
-            echo "No bundled data committed; skipping offline smoke test."
-          fi
-
-  tag-release:
-    name: Tag & dispatch release
-    needs: build
-    runs-on: ubuntu-latest
-    # Only run on direct pushes to main (not PRs)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Detect upstream marker change
-        id: changes
-        run: |
-          BEFORE="${{ github.event.before }}"
-          if [[ "$BEFORE" =~ ^0+$ ]]; then
-            CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r "$GITHUB_SHA")
-          else
-            CHANGED_FILES=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
-          fi
-
-          if grep -Fxq ".github/upstream-ism-tag.txt" <<< "$CHANGED_FILES"; then
-            echo "upstream_marker=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "upstream_marker=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Read version from package.json
-        id: pkg
-        if: steps.changes.outputs.upstream_marker != 'true'
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Check if tag already exists
-        id: check
-        if: steps.changes.outputs.upstream_marker != 'true'
-        run: |
-          if git rev-parse "refs/tags/${{ steps.pkg.outputs.tag }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create and push tag
-        if: steps.changes.outputs.upstream_marker != 'true' && steps.check.outputs.exists == 'false'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "${{ steps.pkg.outputs.tag }}"
-          git push origin "${{ steps.pkg.outputs.tag }}"
-
-      - name: Dispatch release workflow
-        if: steps.changes.outputs.upstream_marker != 'true' && steps.check.outputs.exists == 'false'
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'release.yml',
-              ref: '${{ steps.pkg.outputs.tag }}',
-              inputs: {
-                tag: '${{ steps.pkg.outputs.tag }}',
-                deploy_cloudflare: 'true'
-              }
-            });
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
