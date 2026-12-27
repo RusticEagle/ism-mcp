@@ -148,30 +148,36 @@ Three GitHub Actions workflows ship with the repo:
   it bumps the patch version, updates `.github/upstream-ism-tag.txt`, and pushes
   the change to `main`. It calls the reusable release workflow directly for the
   unpublished commit, rather than relying on a workflow-token push to trigger it.
-- **Release** builds and validates a bundle through the ISM tag recorded for
-  that commit, creates the package version tag, and optionally deploys it to
+- **Release** runs on every push to `main` (and manually or from the sync
+  workflow). If the current version is already published, it first bumps the
+  patch version in a `chore: release vX.Y.Z` commit. It then builds and
+  validates a bundle through the ISM tag recorded for that commit, creates the
+  package version tag, and optionally deploys it to
   Cloudflare. When deployment is enabled it checks the public health endpoint,
   manifest, and MCP catalog metadata before publishing. It attaches the npm
   tarball, its checksum, and the bundle manifest to the GitHub release.
 
 ### One-time repository setup
 
-Allow the sync and tag jobs to write to their intended refs under your branch
+Allow the sync, release version-bump, and tag jobs to write to their intended refs under your branch
 and tag policies. Set `NPM_TOKEN` if the workflow should publish to npm, and
 `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to enable Worker deployment.
 
 ### Cutting a release
 
+Push to `main`. Release reuses `package.json`'s version when it has not been
+published yet, so bump the minor or major version yourself when needed:
+
 ```bash
-# bump version
-npm version patch --no-git-tag-version
-git add package.json package-lock.json
-git commit -m "Bump package version"
+npm version minor --no-git-tag-version
+git commit -am "Bump package version"
 git push
 ```
 
-Run **Release** manually against `main` for an immediate release. The sync
-workflow also retries the current version if it has not been published.
+Otherwise the workflow bumps the patch version for you. If a version tag exists
+but that version was never published (for example, after a failed deploy), the
+next run moves the tag to the new commit instead of bumping the version.
+Bot commits pushed with the workflow token do not trigger further runs.
 Do not create the version tag locally; the release workflow owns it.
 
 The deploy verifier first checks the public URLs that clients use. If
