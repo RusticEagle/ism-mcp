@@ -147,6 +147,7 @@ jobs:
       - if: steps.config.outputs.enabled == 'true'
         run: npm ci --omit=dev
       - name: Deploy Worker
+        id: deploy
         if: steps.config.outputs.enabled == 'true'
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
         with:
@@ -160,40 +161,104 @@ jobs:
           VERSION_TAG: ${{ needs.build.outputs.tag }}
           EXPECTED_TAG: ${{ needs.build.outputs.upstream_tag }}
           EXPECTED_SHA: ${{ needs.build.outputs.upstream_sha }}
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           node --input-type=module <<'NODE'
           import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
           import { setTimeout } from "node:timers/promises";
           const base = "https://ism.mcp.zta.au";
+          const { VERSION_TAG, EXPECTED_TAG, EXPECTED_SHA, DEPLOY_OUTPUT, RUN_URL } = process.env;
+          const userAgent = `ism-mcp-release-verifier/${VERSION_TAG} (+${RUN_URL})`;
+
+          // Cloudflare edge rejections (WAF, Bot Fight Mode, challenges) never reach the Worker,
+          // which only ever answers with JSON or text/plain.
+          class EdgeBlockedError extends Error {}
+
+          async function fetchPublic(path, { query = "", headers = {}, ...options } = {}) {
+            const res = await fetch(`${base}${path}${query}`, {
+              ...options,
+              headers: { "User-Agent": userAgent, ...headers },
+              redirect: "manual",
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!res.ok) {
+              const details = ["cf-ray", "cf-mitigated", "server"]
+                .map((name) => [name, res.headers.get(name)])
+                .filter(([, value]) => value)
+                .map(([name, value]) => `${name}: ${value}`);
+              const suffix = details.length ? ` (${details.join(", ")})` : "";
+              const message = `${path}: HTTP ${res.status}${suffix}`;
+              const html = (res.headers.get("content-type") ?? "").includes("text/html");
+              if (res.headers.has("cf-mitigated") || ([403, 429, 503].includes(res.status) && html)) {
+                throw new EdgeBlockedError(message);
+              }
+              throw new Error(message);
+            }
+            return res;
+          }
+
+          async function verifyPublic() {
+            const query = `?deployment=${EXPECTED_SHA}&attempt=${Date.now()}`;
+            const [health, manifest] = await Promise.all(["/health", "/data/index.json"].map(async (path) => {
+              const res = await fetchPublic(path, { query });
+              return res.json();
+            }));
+            assert.equal(health.version, VERSION_TAG.slice(1));
+            assert.equal(manifest.versions[0].tag, EXPECTED_TAG);
+            assert.equal(manifest.versions[0].sha, EXPECTED_SHA);
+            const mcp = await fetchPublic("/mcp", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+              body: JSON.stringify({
+                jsonrpc: "2.0", id: 1, method: "tools/call",
+                params: { name: "get_version_metadata", arguments: {} },
+              }),
+            });
+            const result = (await mcp.json()).result;
+            assert.equal(result.isError ?? false, false);
+            const metadata = JSON.parse(result.content[0].text);
+            assert.equal(metadata.sha, EXPECTED_SHA);
+            assert.ok(metadata.counts.controls > 0);
+          }
+
+          // Fallback when the runner's IP is blocked at the edge: prove via the authenticated
+          // Cloudflare API that the uploaded bundle is the version serving 100% of traffic.
+          function verifyActiveDeployment() {
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const manifest = JSON.parse(readFileSync("site/data/index.json", "utf8"));
+            assert.equal(pkg.version, VERSION_TAG.slice(1));
+            assert.equal(manifest.versions[0].tag, EXPECTED_TAG);
+            assert.equal(manifest.versions[0].sha, EXPECTED_SHA);
+            const versionId = DEPLOY_OUTPUT?.match(/Current Version ID: ([0-9a-f-]{36})/)?.[1];
+            assert.ok(versionId, "Could not read the deployed Worker version ID from Wrangler output");
+            const status = JSON.parse(execFileSync(
+              "npx", ["--yes", "wrangler@4.177.0", "deployments", "status", "--json"],
+              { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+            ));
+            const active = status.versions.find((v) => v.version_id === versionId);
+            assert.equal(active?.percentage, 100, `Version ${versionId} is not serving all traffic: ${JSON.stringify(status.versions)}`);
+            console.log(`Cloudflare reports Worker version ${versionId} serving 100% of traffic.`);
+          }
+
           for (let i = 0; ; i++) {
             try {
-              const query = `?deployment=${process.env.EXPECTED_SHA}&attempt=${i}`;
-              const [health, manifest] = await Promise.all(["/health", "/data/index.json"].map(async (path) => {
-                const res = await fetch(`${base}${path}${query}`, { signal: AbortSignal.timeout(10_000) });
-                assert.ok(res.ok, `${path}: HTTP ${res.status}`);
-                return res.json();
-              }));
-              assert.equal(health.version, process.env.VERSION_TAG.slice(1));
-              assert.equal(manifest.versions[0].tag, process.env.EXPECTED_TAG);
-              assert.equal(manifest.versions[0].sha, process.env.EXPECTED_SHA);
-              const mcp = await fetch(`${base}/mcp`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-                body: JSON.stringify({
-                  jsonrpc: "2.0", id: 1, method: "tools/call",
-                  params: { name: "get_version_metadata", arguments: {} },
-                }),
-                signal: AbortSignal.timeout(10_000),
-              });
-              assert.ok(mcp.ok, `MCP metadata call returned ${mcp.status}`);
-              const result = (await mcp.json()).result;
-              assert.equal(result.isError ?? false, false);
-              const metadata = JSON.parse(result.content[0].text);
-              assert.equal(metadata.sha, process.env.EXPECTED_SHA);
-              assert.ok(metadata.counts.controls > 0);
+              await verifyPublic();
+              console.log("Public deployment verified.");
               break;
             } catch (err) {
-              if (i === 5) throw err;
+              if (i === 5) {
+                if (!(err instanceof EdgeBlockedError)) throw err;
+                console.log(`::warning title=Public verification blocked by Cloudflare::${err.message}. `
+                  + "The runner was rejected before reaching the Worker; check Security Events for this Ray ID. "
+                  + "Falling back to authenticated deployment verification.");
+                verifyActiveDeployment();
+                break;
+              }
               console.warn(`Waiting for deployment: ${err.message}`);
               await setTimeout(5000);
             }

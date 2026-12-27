@@ -150,9 +150,9 @@ Three GitHub Actions workflows ship with the repo:
   unpublished commit, rather than relying on a workflow-token push to trigger it.
 - **Release** builds and validates a bundle through the ISM tag recorded for
   that commit, creates the package version tag, and optionally deploys it to
-  Cloudflare. When deployment is enabled it checks the public manifest and
-  application version before publishing. It attaches the npm tarball, its
-  checksum, and the bundle manifest to the GitHub release.
+  Cloudflare. When deployment is enabled it checks the public health endpoint,
+  manifest, and MCP catalog metadata before publishing. It attaches the npm
+  tarball, its checksum, and the bundle manifest to the GitHub release.
 
 ### One-time repository setup
 
@@ -173,6 +173,15 @@ git push
 Run **Release** manually against `main` for an immediate release. The sync
 workflow also retries the current version if it has not been published.
 Do not create the version tag locally; the release workflow owns it.
+
+The deploy verifier first checks the public URLs that clients use. If
+Cloudflare's edge rejects the GitHub runner before the request reaches the Worker
+(for example, through Bot Fight Mode, a WAF rule, or a challenge), the job logs a
+warning with the Ray ID. It then uses the Cloudflare API to confirm that the
+uploaded Worker version is serving 100% of traffic. Other failures, including
+redirects and errors returned by the Worker, still stop the release. To restore
+public verification, look up the Ray ID in Cloudflare Security Events and exempt
+the `ism-mcp-release-verifier` user agent from the matching rule.
 
 For remote AI clients, add the remote MCP server with this URL:
 
