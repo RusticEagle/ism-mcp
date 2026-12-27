@@ -175,7 +175,7 @@ jobs:
       - name: Check deployment configuration
         id: config
         env:
-          DEPLOY: ${{ inputs.deploy_cloudflare }}
+          DEPLOY: ${{ inputs.deploy_cloudflare || github.event_name == 'push' }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
