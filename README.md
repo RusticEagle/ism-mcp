@@ -9,7 +9,7 @@ Data is sourced live from the official ASD/ACSC OSCAL mirror:
 > <https://github.com/AustralianCyberSecurityCentre/ism-oscal>
 
 Node discovers date-tagged releases via the GitHub API and fetches data by
-commit SHA. npm and GitHub release bundles include historical catalogs back to
+commit SHA. GitHub release bundles include historical catalogs back to
 `v2022.09.14` and available historical profiles. The hosted Worker and offline
 Node installations serve the releases included in their deployed bundle.
 
@@ -58,7 +58,7 @@ cannot be determined from the bundle.
 
 ## Install
 
-Install the npm package or download the matching tarball from [GitHub
+Download the package tarball from [GitHub
 Releases](https://github.com/RusticEagle/ism-mcp/releases/latest). The tarball
 includes ISM data but not npm dependencies. For a fresh air-gapped install,
 use a dependency mirror or build and transfer the Docker image before going offline.
@@ -154,14 +154,14 @@ Three GitHub Actions workflows ship with the repo:
   validates a bundle through the ISM tag recorded for that commit, creates the
   package version tag, and optionally deploys it to
   Cloudflare. When deployment is enabled it checks the public health endpoint,
-  manifest, and MCP catalog metadata before publishing. It attaches the npm
+  manifest, and MCP catalog metadata before publishing. It attaches the package
   tarball, its checksum, and the bundle manifest to the GitHub release.
 
 ### One-time repository setup
 
-Allow the sync, release version-bump, and tag jobs to write to their intended refs under your branch
-and tag policies. Set `NPM_TOKEN` if the workflow should publish to npm, and
-`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to enable Worker deployment.
+Allow the sync, release version-bump, and tag jobs to write to their intended
+refs under your branch and tag policies. Set `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` to enable Worker deployment.
 
 ### Cutting a release
 

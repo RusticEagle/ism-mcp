@@ -57,8 +57,7 @@ jobs:
           tag="v$version"
           retag=false
           if git show-ref --verify --quiet "refs/tags/$tag" && [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
-            published="$(npm view "ism-mcp@$version" version 2>/dev/null || true)"
-            if [[ -z "$published" ]] && ! gh release view "$tag" >/dev/null 2>&1; then
+            if ! gh release view "$tag" >/dev/null 2>&1; then
               echo "$tag was never published; moving it to $(git rev-parse HEAD)."
               retag=true
             elif [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
@@ -324,7 +323,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -332,26 +330,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-bundle
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "24"
-          registry-url: https://registry.npmjs.org
       - name: Verify release checksum
         env:
           TGZ: ${{ needs.build.outputs.tgz }}
         run: sha256sum --check "$TGZ.sha256"
-      - name: Publish to npm if configured and not already published
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          TGZ: ${{ needs.build.outputs.tgz }}
-          TAG: ${{ needs.build.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then exit 0; fi
-          published="$(npm view "ism-mcp@${TAG#v}" version --json || true)"
-          if [[ "$published" != "\"${TAG#v}\"" ]]; then
-            npm publish "$TGZ" --provenance --access public
-          fi
       - name: Update rolling tag and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
